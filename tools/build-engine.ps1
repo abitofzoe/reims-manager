@@ -61,7 +61,33 @@ if ($pin.sources.Contains('libusb')) {
     $pkg=Join-Path $libusbPrefix 'lib/pkgconfig'
     $env:PKG_CONFIG_PATH=$pkg
     $env:PKG_CONFIG_LIBDIR=($pkg,(Join-Path $MsysRoot 'ucrt64/lib/pkgconfig'),(Join-Path $MsysRoot 'ucrt64/share/pkgconfig')) -join ';'
-    Invoke-ReimsMsys 'test "$(pkg-config --variable=prefix libusb-1.0)" = "$(cygpath -m "$REIMS_LIBUSB_PREFIX")"'
+
+    # Convert the custom libusb directory to an MSYS2 path
+    $cygpath=Join-Path $MsysRoot 'usr/bin/cygpath.exe'
+    $env:REIMS_USB_PC=& $cygpath -u $pkg
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Failed to convert libusb path'
+    }
+
+    # Prioritize custom libusb in subsequent Bash sessions
+    $env:BASH_ENV=(Join-Path $libusbWork 'reims-env.sh').Replace('\','/')
+
+    $hook='[[ ${PKG_CONFIG_PATH-} == "$REIMS_USB_PC":* || ${PKG_CONFIG_PATH-} == "$REIMS_USB_PC" ]] || export PKG_CONFIG_PATH="$REIMS_USB_PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"'
+
+    Set-Content -LiteralPath $env:BASH_ENV -Value $hook -Encoding utf8NoBOM -NoNewline
+
+    # Verify the actual directories and print diagnostic information
+    $check=@'
+set -e
+want=$(cygpath -u "$REIMS_LIBUSB_PREFIX")
+printf "PKG_CONFIG_PATH=%s\n" "$PKG_CONFIG_PATH"
+got=$(pkg-config --variable=prefix libusb-1.0)
+pc=$(pkg-config --variable=pcfiledir libusb-1.0)
+printf "Expected: %s\nActual: %s\nPC dir: %s\n" "$want" "$got" "$pc"
+[[ "$got" -ef "$want" && "$pc/libusb-1.0.pc" -ef "$want/lib/pkgconfig/libusb-1.0.pc" ]]
+'@
+
+    Invoke-ReimsMsys ($check.Replace("`r",""))
     & "$PSScriptRoot/fetch-iphone-usb-driver.ps1" -ArchiveDirectory $downloads
     $driverPackage=Join-Path $work 'iphone-usb-driver'
     & "$PSScriptRoot/bundle-iphone-usb-driver.ps1" -ArchiveDirectory $downloads -OutputDirectory $driverPackage -SevenZip (Join-Path $seven '7z.exe') | Out-Null
