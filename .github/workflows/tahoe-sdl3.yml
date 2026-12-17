@@ -1,0 +1,276 @@
+name: Repair Tahoe SDL3 and validate
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  repair:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3ee1ee3ebcd1cb4d1b9792c743d47c1cf5c1bc50
+          persist-credentials: false
+
+      - name: Fetch the original candidate and verify the outer artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $list = Invoke-RestMethod -Uri "$url/runs/49864505305/artifacts" -Headers $headers
+          $items = @($list.artifacts | Where-Object { $_.name -ceq 'UNVALIDATED-Tahoe-candidate' })
+          if ($items.Count -ne 1 -or $items[0].expired) {
+              throw 'Original artifact missing or expired. This workflow will not trigger a rebuild.'
+          }
+          $id = [long]$items[0].id
+          $archive = Join-Path $env:RUNNER_TEMP 'github-artifact.zip'
+          Invoke-WebRequest -Uri "$url/artifacts/$id/zip" -Headers $headers -OutFile $archive -MaximumRetryCount 2 -RetryIntervalSec 5
+          # The run summary hashes GitHub's wrapper, not the inner candidate.zip.
+          $expected = '78f9c995e9d1e2a9ccea8c625becc0bc8dec0a548b7b42d25c5ad3885efd68f8'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+              throw 'The downloaded artifact does not match the original run. Stopping before extraction.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath ./staging
+
+      - name: Verify original engine and fetch the pinned UCRT64 SDL3 package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./backend/engine-package.ps1
+          $original = (Resolve-Path ./staging/candidate.zip).Path
+          $work = Join-Path $env:RUNNER_TEMP 'reims-original'
+          Expand-ReimsPackage $original $work
+          $m = Read-ReimsEngine $work -VerifyFiles
+          $pin = Get-ReimsEngineLock
+          if (!$m -or $m.id -cne $pin.id) { throw 'Unexpected Tahoe engine ID.' }
+          Write-Host "Verified original $($m.id)"
+          Get-Content -LiteralPath (Join-Path $work 'licenses/msys2-packages.txt') |
+              Select-String -Pattern '(?i)-sdl(2|3)' | ForEach-Object { Write-Host $_.Line }
+
+          $file = 'mingw-w64-ucrt-x86_64-sdl3-3.4.22-1-any.pkg.tar.zst'
+          $pkg = Join-Path $env:RUNNER_TEMP 'sdl3.pkg.tar.zst'
+          $expected = '88f52d2cee6fd5aaa91a3389ba974e0fe089005d5f8bd36867997ca59f1cfa81'
+          $mirrors = @('https://repo.msys2.org/mingw/ucrt64', 'https://mirror.msys2.org/mingw/ucrt64')
+          $ok = $false
+          foreach ($mirror in $mirrors) {
+              try {
+                  Invoke-WebRequest -Uri "$mirror/$file" -OutFile $pkg -TimeoutSec 75 -MaximumRetryCount 1 -RetryIntervalSec 3
+              } catch {
+                  Write-Warning "Download from $mirror failed. $($_.Exception.Message)"
+                  continue
+              }
+              if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne $expected) {
+                  throw 'SDL3 package SHA256 mismatch.'
+              }
+              $ok = $true
+              break
+          }
+          if (!$ok) { throw "Could not download $file from MSYS2." }
+          Write-Host "Verified $file"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+          architecture: x64
+
+      - name: Add SDL3 beside SDL2 and rebuild the manifest and ZIP
+        shell: python
+        run: |
+          from compression import zstd
+          import hashlib, json, os, tarfile, zipfile
+          from pathlib import Path, PurePosixPath
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          root = temp / "reims-original"
+          meta = root / "reims-engine.json"
+          manifest = json.loads(meta.read_text(encoding="utf-8-sig"))
+          files = manifest["files"]
+          qemu = PurePosixPath(manifest["paths"]["qemu"])
+          if qemu.parent.as_posix() != "bin" or not (root / "bin/SDL2.dll").is_file():
+              raise RuntimeError("Expected the original QEMU and SDL2 in bin")
+          needed = {"ucrt64/bin/SDL3.dll": "bin/SDL3.dll",
+                    "ucrt64/share/licenses/SDL3/LICENSE.txt": "licenses/native-dependencies/SDL3/LICENSE.txt"}
+          parts = {}
+          with zstd.open(temp / "sdl3.pkg.tar.zst", "rb") as stream:
+              with tarfile.open(fileobj=stream, mode="r|") as archive:
+                  for item in archive:
+                      name = PurePosixPath(item.name).as_posix()
+                      if name not in needed:
+                          continue
+                      if not item.isfile() or item.size > 32 * 1024**2 or name in parts:
+                          raise ValueError(f"Unexpected SDL3 package entry {name}")
+                      parts[name] = archive.extractfile(item).read()
+          if parts.keys() != needed.keys():
+              raise ValueError(f"Missing MSYS2 files {needed.keys() - parts.keys()}")
+          for name, dest in needed.items():
+              # Preserve the original spelling if the license was already collected.
+              rel = next((k for k in files if k.casefold() == dest.casefold()), dest)
+              target = root / rel
+              data = parts[name]
+              digest = hashlib.sha256(data).hexdigest()
+              if target.exists() and files[rel].lower() == digest:
+                  print(f"Already present: {rel}")
+                  continue
+              target.parent.mkdir(exist_ok=True, parents=True)
+              target.write_bytes(data)
+              files[rel] = digest
+              print(f"Packaged {rel} SHA256 {digest}")
+          meta.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          with zipfile.ZipFile("staging/repaired.zip", "x", zipfile.ZIP_DEFLATED, compresslevel=6) as out:
+              for rel in sorted(files):
+                  out.write(root / rel, rel)
+              out.write(meta, "reims-engine.json")
+          print("Repaired ZIP ready for clean extraction and native checks.")
+
+      - name: Verify the repaired ZIP and run all native checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = (Resolve-Path ./staging/repaired.zip).Path
+          $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+
+          # Only inspect windows and controls belonging to the timed-out process.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class TahoeDialog {
+              delegate bool Visitor(IntPtr hwnd, IntPtr data);
+              [DllImport("user32.dll")] static extern bool EnumWindows(Visitor visit, IntPtr data);
+              [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Visitor visit, IntPtr data);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+              [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+              static extern int GetClassName(IntPtr h, StringBuilder buffer, int size);
+              [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+              static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, UIntPtr maxChars,
+                  [Out] StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+
+              static void Read(IntPtr h, string kind, List<string> lines) {
+                  var name = new StringBuilder(256);
+                  GetClassName(h, name, name.Capacity);
+                  var text = new StringBuilder(8192);
+                  UIntPtr copied;
+                  // WM_GETTEXT, SMTO_ABORTIFHUNG, 400 ms per control.
+                  var ok = SendMessageTimeoutW(h, 0x000D, (UIntPtr)8192u, text, 2, 400, out copied);
+                  var value = ok == IntPtr.Zero ? "[unavailable]" : text.ToString().Replace("\r"," ").Replace("\n"," ");
+                  lines.Add("QEMU " + kind + " [" + name + "] " + value);
+              }
+              public static string[] Inspect(uint pid) {
+                  var lines = new List<string>();
+                  Visitor child = (h, arg) => {
+                      uint owner;
+                      GetWindowThreadProcessId(h, out owner);
+                      if (owner == pid) Read(h, "control", lines);
+                      return lines.Count < 48;
+                  };
+                  Visitor top = (h, arg) => {
+                      uint owner;
+                      GetWindowThreadProcessId(h, out owner);
+                      if (owner == pid) {
+                          Read(h, "window", lines);
+                          EnumChildWindows(h, child, IntPtr.Zero);
+                      }
+                      return lines.Count < 48;
+                  };
+                  EnumWindows(top, IntPtr.Zero);
+                  if (lines.Count == 0) lines.Add("QEMU window unavailable on this desktop.");
+                  return lines.ToArray();
+              }
+          }
+          '@
+
+          # Add diagnostics to the runner's copy. Leave the executable checks,
+          # PATH restriction, stream readers and process-tree cleanup in place.
+          $helper = (Resolve-Path ./backend/engine-package.ps1).Path
+          $code = [IO.File]::ReadAllText($helper)
+          $start = '$process=[Diagnostics.Process]::Start($info)'
+          $kill = 'try { $process.Kill($true) }'
+          foreach ($key in @($start,$kill)) {
+              if (!$code.Contains($key)) { throw "Unexpected helper. Missing $key" }
+          }
+          $log = @'
+          $cmd = "$($info.FileName) $($info.ArgumentList -join ' ')"
+          Write-Host "Starting probe $cmd"
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $process=[Diagnostics.Process]::Start($info)
+          '@
+          $timeout = @'
+          Write-Warning "Timeout after $($clock.Elapsed) running $cmd"
+          try {
+              $process.Refresh()
+              Write-Host "PID $($process.Id), CPU $($process.TotalProcessorTime), window '$($process.MainWindowTitle)'"
+          } catch { Write-Warning "Cannot read process details: $_" }
+          try {
+              foreach ($line in [TahoeDialog]::Inspect($process.Id)) { Write-Host $line }
+          } catch { Write-Warning "Cannot inspect QEMU window: $_" }
+          try {
+              $loaded = @($process.Modules | Where-Object { $_.FileName -notlike "$env:windir\*" })
+              Write-Host ("Loaded application modules: " + ($loaded.ModuleName -join ', '))
+          } catch { Write-Warning "Cannot list loaded modules: $_" }
+          try { $process.Kill($true) }
+          '@
+          $code = $code.Replace($start,$log).Replace($kill,$timeout)
+          $read = '$output=$stdout.GetAwaiter().GetResult()'
+          $report = 'Write-Host ("Exit 0x{0:X8} after {1} ms" -f $process.ExitCode,$clock.ElapsedMilliseconds)'
+          $code = $code.Replace($read, $report + [Environment]::NewLine + $read)
+          $throw = 'throw "Native tool timed out and its owned process tree was terminated: $($probe[0])"'
+          $details = @'
+          foreach ($stream in @($stdout,$stderr)) {
+              try {
+                  if ($stream.Wait(2000)) {
+                      $text = $stream.GetAwaiter().GetResult()
+                      if ($text) { Write-Host $text.Substring(0,[Math]::Min(2000,$text.Length)) }
+                  }
+              } catch { Write-Warning "Could not collect output: $_" }
+          }
+          throw "Timed out running $cmd"
+          '@
+          $code = $code.Replace($throw,$details)
+          [IO.File]::WriteAllText($helper,$code)
+          . $helper
+          $folder = Join-Path $env:RUNNER_TEMP 'reims-probe'
+          Expand-ReimsPackage $zip $folder
+          $manifest = Read-ReimsEngine $folder -VerifyFiles
+          $pin = Get-ReimsEngineLock
+          if (!$manifest -or $manifest.id -cne $pin.id) { throw 'Unexpected Tahoe engine ID.' }
+
+          # Avoid a hidden Windows critical-error dialog on the CI desktop.
+          Add-Type -TypeDefinition @'
+          using System.Runtime.InteropServices;
+          public static class ReimsProbeMode {
+              [DllImport("kernel32.dll")] public static extern uint GetErrorMode();
+              [DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
+          }
+          '@
+          $old = [ReimsProbeMode]::GetErrorMode()
+          try {
+              [void][ReimsProbeMode]::SetErrorMode(($old -bor 3))
+              Test-ReimsNativeEngine $folder -TimeoutMilliseconds 30000
+          } finally {
+              [void][ReimsProbeMode]::SetErrorMode($old)
+          }
+          [void](Read-ReimsEngine $folder -VerifyFiles)
+          Write-Host "Passed native checks including WHPX and apple-gfx-pci for $($manifest.id)"
+          $out = New-Item -ItemType Directory -Path ./verified
+          $asset = $pin.asset
+          if ($asset -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*\.zip$') { throw "Unexpected ZIP name $asset" }
+          Copy-Item -LiteralPath $zip -Destination (Join-Path $out.FullName $asset)
+          "$($digest.ToLowerInvariant())  $asset" | Set-Content -LiteralPath (Join-Path $out.FullName "$asset.sha256") -Encoding utf8NoBOM
+          Copy-Item -LiteralPath (Join-Path $folder 'reims-engine.json') -Destination $out.FullName
+      - name: Upload validated engine and matching checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ReimsEngine-win-x64
+          path: verified/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
