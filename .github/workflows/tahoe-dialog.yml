@@ -1,0 +1,184 @@
+name: Read Tahoe QEMU error
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3ee1ee3ebcd1cb4d1b9792c743d47c1cf5c1bc50
+          persist-credentials: false
+
+      - name: Fetch the original candidate and verify the outer artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $list = Invoke-RestMethod -Uri "$url/runs/49864505305/artifacts" -Headers $headers
+          $items = @($list.artifacts | Where-Object { $_.name -ceq 'UNVALIDATED-Tahoe-candidate' })
+          if ($items.Count -ne 1 -or $items[0].expired) {
+              throw 'Original artifact missing or expired. This workflow will not trigger a rebuild.'
+          }
+          $id = [long]$items[0].id
+          $archive = Join-Path $env:RUNNER_TEMP 'github-artifact.zip'
+          Invoke-WebRequest -Uri "$url/artifacts/$id/zip" -Headers $headers -OutFile $archive -MaximumRetryCount 2 -RetryIntervalSec 5
+          # The run summary hashes GitHub's wrapper, not the inner candidate.zip.
+          $expected = '78f9c995e9d1e2a9ccea8c625becc0bc8dec0a548b7b42d25c5ad3885efd68f8'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+              throw 'The downloaded artifact does not match the original run. Stopping before extraction.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath ./staging
+
+      - name: Run native validation and capture QEMU dialog text
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = (Resolve-Path ./staging/candidate.zip).Path
+          $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+
+          # Only inspect windows and controls belonging to the timed-out process.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class TahoeDialog {
+              delegate bool Visitor(IntPtr hwnd, IntPtr data);
+              [DllImport("user32.dll")] static extern bool EnumWindows(Visitor visit, IntPtr data);
+              [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Visitor visit, IntPtr data);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+              [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+              static extern int GetClassName(IntPtr h, StringBuilder buffer, int size);
+              [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+              static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, UIntPtr maxChars,
+                  [Out] StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+
+              static void Read(IntPtr h, string kind, List<string> lines) {
+                  var name = new StringBuilder(256);
+                  GetClassName(h, name, name.Capacity);
+                  var text = new StringBuilder(8192);
+                  UIntPtr copied;
+                  // WM_GETTEXT, SMTO_ABORTIFHUNG, 400 ms per control.
+                  var ok = SendMessageTimeoutW(h, 0x000D, (UIntPtr)8192u, text, 2, 400, out copied);
+                  var value = ok == IntPtr.Zero ? "[unavailable]" : text.ToString().Replace("\r"," ").Replace("\n"," ");
+                  lines.Add("QEMU " + kind + " [" + name + "] " + value);
+              }
+              public static string[] Inspect(uint pid) {
+                  var lines = new List<string>();
+                  Visitor child = (h, arg) => {
+                      uint owner;
+                      GetWindowThreadProcessId(h, out owner);
+                      if (owner == pid) Read(h, "control", lines);
+                      return lines.Count < 48;
+                  };
+                  Visitor top = (h, arg) => {
+                      uint owner;
+                      GetWindowThreadProcessId(h, out owner);
+                      if (owner == pid) {
+                          Read(h, "window", lines);
+                          EnumChildWindows(h, child, IntPtr.Zero);
+                      }
+                      return lines.Count < 48;
+                  };
+                  EnumWindows(top, IntPtr.Zero);
+                  if (lines.Count == 0) lines.Add("QEMU window unavailable on this desktop.");
+                  return lines.ToArray();
+              }
+          }
+          '@
+
+          # Add diagnostics to the runner's copy. Leave the executable checks,
+          # PATH restriction, stream readers and process-tree cleanup in place.
+          $helper = (Resolve-Path ./backend/engine-package.ps1).Path
+          $code = [IO.File]::ReadAllText($helper)
+          $start = '$process=[Diagnostics.Process]::Start($info)'
+          $kill = 'try { $process.Kill($true) }'
+          foreach ($key in @($start,$kill)) {
+              if (!$code.Contains($key)) { throw "Unexpected helper. Missing $key" }
+          }
+          $log = @'
+          $cmd = "$($info.FileName) $($info.ArgumentList -join ' ')"
+          Write-Host "Starting probe $cmd"
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $process=[Diagnostics.Process]::Start($info)
+          '@
+          $timeout = @'
+          Write-Warning "Timeout after $($clock.Elapsed) running $cmd"
+          try {
+              $process.Refresh()
+              Write-Host "PID $($process.Id), CPU $($process.TotalProcessorTime), window '$($process.MainWindowTitle)'"
+          } catch { Write-Warning "Cannot read process details: $_" }
+          try {
+              foreach ($line in [TahoeDialog]::Inspect($process.Id)) { Write-Host $line }
+          } catch { Write-Warning "Cannot inspect QEMU window: $_" }
+          try {
+              $loaded = @($process.Modules | Where-Object { $_.FileName -notlike "$env:windir\*" })
+              Write-Host ("Loaded application modules: " + ($loaded.ModuleName -join ', '))
+          } catch { Write-Warning "Cannot list loaded modules: $_" }
+          try { $process.Kill($true) }
+          '@
+          $code = $code.Replace($start,$log).Replace($kill,$timeout)
+          $read = '$output=$stdout.GetAwaiter().GetResult()'
+          $report = 'Write-Host ("Exit 0x{0:X8} after {1} ms" -f $process.ExitCode,$clock.ElapsedMilliseconds)'
+          $code = $code.Replace($read, $report + [Environment]::NewLine + $read)
+          $throw = 'throw "Native tool timed out and its owned process tree was terminated: $($probe[0])"'
+          $details = @'
+          foreach ($stream in @($stdout,$stderr)) {
+              try {
+                  if ($stream.Wait(2000)) {
+                      $text = $stream.GetAwaiter().GetResult()
+                      if ($text) { Write-Host $text.Substring(0,[Math]::Min(2000,$text.Length)) }
+                  }
+              } catch { Write-Warning "Could not collect output: $_" }
+          }
+          throw "Timed out running $cmd"
+          '@
+          $code = $code.Replace($throw,$details)
+          [IO.File]::WriteAllText($helper,$code)
+          . $helper
+          $folder = Join-Path $env:RUNNER_TEMP 'reims-probe'
+          Expand-ReimsPackage $zip $folder
+          $manifest = Read-ReimsEngine $folder -VerifyFiles
+          $pin = Get-ReimsEngineLock
+          if (!$manifest -or $manifest.id -cne $pin.id) { throw 'Unexpected Tahoe engine ID.' }
+
+          # Avoid a hidden Windows critical-error dialog on the CI desktop.
+          Add-Type -TypeDefinition @'
+          using System.Runtime.InteropServices;
+          public static class ReimsProbeMode {
+              [DllImport("kernel32.dll")] public static extern uint GetErrorMode();
+              [DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);
+          }
+          '@
+          $old = [ReimsProbeMode]::GetErrorMode()
+          try {
+              [void][ReimsProbeMode]::SetErrorMode(($old -bor 3))
+              Test-ReimsNativeEngine $folder -TimeoutMilliseconds 30000
+          } finally {
+              [void][ReimsProbeMode]::SetErrorMode($old)
+          }
+          $out = New-Item -ItemType Directory -Path ./verified
+          $asset = $pin.asset
+          if ($asset -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*\.zip$') { throw "Unexpected ZIP name $asset" }
+          Copy-Item -LiteralPath $zip -Destination (Join-Path $out.FullName $asset)
+          "$($digest.ToLowerInvariant())  $asset" | Set-Content -LiteralPath (Join-Path $out.FullName "$asset.sha256") -Encoding utf8NoBOM
+          Copy-Item -LiteralPath (Join-Path $folder 'reims-engine.json') -Destination $out.FullName
+      - name: Upload validated engine and matching checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ReimsEngine-win-x64
+          path: verified/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
